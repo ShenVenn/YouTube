@@ -36,6 +36,25 @@ fn freshen(items: Vec<Item>) -> Vec<Item> {
     fresh
 }
 
+/// Enough videos to fill the first rows of the grid.
+const MIN_VIDEOS: usize = 18;
+
+/// A first page from YouTube can be too short to fill the grid (Shorts are shown
+/// apart): fetch up to two more pages before showing or caching it.
+fn top_up(mut page: Page, more: impl Fn(&str) -> anyhow::Result<Page>) -> Page {
+    for _ in 0..2 {
+        let videos = page.items.iter().filter(|i| matches!(i, Item::Video(v) if !v.is_short)).count();
+        if videos >= MIN_VIDEOS {
+            break;
+        }
+        let Some(token) = page.continuation.clone() else { break };
+        let Ok(next) = more(&token) else { break };
+        page.items.extend(next.items);
+        page.continuation = next.continuation;
+    }
+    page
+}
+
 /// Where the home feed comes from, so a cached feed is only shown for the same source.
 fn feed_source() -> &'static str {
     if crate::api::web::connected() {
@@ -296,14 +315,16 @@ impl HomePage {
                 from_cache = true;
             }
         }
-        let shown_at = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
             let res = blocking(move || -> anyhow::Result<(Vec<Item>, Option<String>)> {
                 if chip == 0 && crate::api::web::connected() {
                     // the account's home feed exactly as youtube.com builds it
                     for _ in 0..2 {
                         match crate::api::web::home() {
-                            Ok(p) if !p.items.is_empty() => return Ok((freshen(p.items), p.continuation.map(|c| format!("{WEB}{c}")))),
+                            Ok(p) if !p.items.is_empty() => {
+                                let p = top_up(p, |t| crate::api::web::browse_continue(t));
+                                return Ok((freshen(p.items), p.continuation.map(|c| format!("{WEB}{c}"))));
+                            }
                             _ => std::thread::sleep(std::time::Duration::from_millis(400)),
                         }
                     }
@@ -317,8 +338,8 @@ impl HomePage {
                     });
                     if let Some(p) = home {
                         if !p.items.is_empty() {
-                            // shown as soon as the first page is in; the next page loads
-                            // when scrolling, instead of making the start wait for it
+                            // a short first page is topped up so the grid starts full
+                            let p = top_up(p, |t| crate::api::auth::browse_continue(t));
                             return Ok((freshen(p.items), p.continuation.map(|c| format!("{ACCOUNT}{c}"))));
                         }
                     }
@@ -415,15 +436,13 @@ impl HomePage {
                         if chip == 0 && !items.is_empty() {
                             save_home(&items);
                         }
-                        // the cached feed stays if the user is already scrolling through it,
-                        // or has been looking at it for a while: a slow fetch must not swap the
-                        // videos under the pointer (the new feed is saved for the next start)
-                        let scrolled = this.scroll.scroll_px_offset_for_scrollbar().y < px(-40.);
-                        let settled = shown_at.elapsed() > std::time::Duration::from_secs(8);
-                        if !(from_cache && (scrolled || settled)) {
+                        // the cached feed on screen is never swapped out: the new one is
+                        // saved (above) and shown at the next start
+                        if !from_cache {
                             this.items = Load::Ready(Arc::new(items));
-                            this.continuation = cont;
                         }
+                        // lets scrolling down load more, with a cached feed too
+                        this.continuation = cont;
                     }
                     Err(_) if from_cache => {}
                     Err(e) => this.items = Load::Error(e.to_string()),
@@ -471,7 +490,9 @@ impl HomePage {
                 this.loading_more = false;
                 if let Ok(p) = res {
                     if let Some(items) = this.items.ready_mut() {
-                        Arc::make_mut(items).extend(p.items);
+                        // a cached feed and the next page can share videos
+                        let seen: std::collections::HashSet<String> = items.iter().filter_map(|i| i.as_video().map(|v| v.id.clone())).collect();
+                        Arc::make_mut(items).extend(p.items.into_iter().filter(|i| i.as_video().map_or(true, |v| !seen.contains(&v.id))));
                     }
                     this.continuation = p.continuation;
                 } else {

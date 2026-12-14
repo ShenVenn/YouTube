@@ -270,6 +270,10 @@ impl HomePage {
         s
     }
 
+    pub fn is_loading(&self) -> bool {
+        matches!(self.items, Load::Loading) && !self.feed_hidden
+    }
+
     fn load(&mut self, cx: &mut Context<Self>) {
         self.items = Load::Loading;
         self.continuation = None;

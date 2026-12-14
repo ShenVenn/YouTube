@@ -1448,6 +1448,7 @@ pub struct AppView {
     had_mini_video: bool,
     pending_home: Option<PendingHome>,
     pending_home_serial: u64,
+    cached_watch: Option<(String, AnyView)>,
 }
 
 struct PendingHome {
@@ -1802,6 +1803,7 @@ impl AppView {
             had_mini_video: false,
             pending_home: None,
             pending_home_serial: 0,
+            cached_watch: None,
             route: start,
             page,
             history: Vec::new(),
@@ -2225,6 +2227,7 @@ impl AppView {
         self.history_suggestions.clear();
         self.suggestions.clear();
         self.pending_watch_sync = None;
+        self.cached_watch = None;
         if let Some(pip) = crate::ui::pip::handle(cx) {
             let _ = pip.update(cx, |_, window, cx| crate::ui::pip::close(window, cx));
         }
@@ -2409,7 +2412,14 @@ impl AppView {
             }
             return;
         }
-        let page = build_page(&route, window, cx);
+        let page = match &route {
+            Route::Watch { id, start: None, .. }
+                if self.cached_watch.as_ref().is_some_and(|(cid, _)| cid == id) =>
+            {
+                self.cached_watch.as_ref().unwrap().1.clone()
+            }
+            _ => build_page(&route, window, cx),
+        };
         self.finish_go(route, page, keep_playing, window, cx);
     }
 
@@ -2432,6 +2442,7 @@ impl AppView {
         }
         if let Route::Watch { id, .. } = &old_route {
             let id = id.clone();
+            self.cached_watch = Some((id.clone(), old_page.clone()));
             self.remember_tab_video(&id, cx);
         }
         // Don't keep stale watch pages in history for the same video
@@ -5031,22 +5042,46 @@ impl Render for AppView {
             )
             // youtube.com's thin bar across the top while a page opens: it runs to the
             // end and fades, once for each page shown (back and forward too)
-            .child({
-                let accent = pal(cx).accent;
-                div()
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .h(px(3.))
-                    .bg(accent)
-                    .with_animation(
-                        SharedString::from(format!("page-bar-{}", self.page.entity_id())),
-                        Animation::new(std::time::Duration::from_millis(650)),
-                        |d, t| {
-                            let grow = ease_out_quint()((t / 0.7).min(1.0));
-                            d.w(relative(grow)).opacity(if t < 0.7 { 1.0 } else { 1.0 - (t - 0.7) / 0.3 })
-                        },
-                    )
+            .when_some(self.pending_home.as_ref(), |d, pending| {
+                d.child(
+                    div()
+                        .id("home-loading-bar")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(3.))
+                        .bg(p.accent.opacity(0.2))
+                        .child(
+                            div()
+                                .h_full()
+                                .bg(p.accent)
+                                .with_animation(
+                                    SharedString::from(format!("home-load-{}", pending.serial)),
+                                    Animation::new(std::time::Duration::from_millis(2500))
+                                        .with_easing(ease_out_quint()),
+                                    |d, t| d.w(relative(0.08 + t * 0.84)),
+                                ),
+                        ),
+                )
+            })
+            .when(self.pending_home.is_none() && self.route != Route::Home, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .h(px(3.))
+                        .bg(p.accent)
+                        .with_animation(
+                            SharedString::from(format!("page-bar-{page_id}")),
+                            Animation::new(std::time::Duration::from_millis(650)),
+                            |d, t| {
+                                let grow = ease_out_quint()((t / 0.7).min(1.0));
+                                d.w(relative(grow)).opacity(if t < 0.7 { 1.0 } else { 1.0 - (t - 0.7) / 0.3 })
+                            },
+                        ),
+                )
             });
         if fullscreen {
             root = root.child(page_area.size_full());
@@ -5111,32 +5146,6 @@ impl Render for AppView {
         }
         root = root.children(self.render_dl_panel(cx));
         root = root.children(self.render_menu(window, cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
-        if let Some(pending) = &self.pending_home {
-            root = root.child(
-                deferred(
-                    div()
-                        .id("home-loading-bar")
-                        .absolute()
-                        .top_0()
-                        .left_0()
-                        .right_0()
-                        .h(px(3.))
-                        .bg(p.accent.opacity(0.2))
-                        .child(
-                            div()
-                                .h_full()
-                                .bg(p.accent)
-                                .with_animation(
-                                    SharedString::from(format!("home-load-{}", pending.serial)),
-                                    Animation::new(std::time::Duration::from_millis(2500))
-                                        .with_easing(ease_out_quint()),
-                                    |d, t| d.w(relative(0.08 + t * 0.84)),
-                                ),
-                        ),
-                )
-                .with_priority(6),
-            );
-        }
         root
     }
 }

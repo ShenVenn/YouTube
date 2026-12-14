@@ -1446,6 +1446,16 @@ pub struct AppView {
     dl_panel: bool,
     _subs: Vec<Subscription>,
     had_mini_video: bool,
+    pending_home: Option<PendingHome>,
+    pending_home_serial: u64,
+}
+
+struct PendingHome {
+    page: Entity<home::HomePage>,
+    keep_playing: bool,
+    same_route: bool,
+    serial: u64,
+    _sub: Subscription,
 }
 
 impl AppView {
@@ -1790,6 +1800,8 @@ impl AppView {
             next_tab_id,
             independent_tab_playback,
             had_mini_video: false,
+            pending_home: None,
+            pending_home_serial: 0,
             route: start,
             page,
             history: Vec::new(),
@@ -2342,10 +2354,52 @@ impl AppView {
             Route::Channel(id) | Route::Playlist(id) | Route::Watch { id, .. } if id.is_empty() => return,
             _ => {}
         }
+        self.pending_home = None;
         cx.set_global(OpenMenu(None));
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
         self.drawer_open = false;
+        if route == Route::Home {
+            let same_route = self.route == Route::Home;
+            let home_page = cx.new(|cx| home::HomePage::new(0, window, cx));
+            if home_page.read(cx).is_loading() {
+                self.pending_home_serial += 1;
+                let serial = self.pending_home_serial;
+                let sub = cx.observe_in(&home_page, window, move |this, entity, window, cx| {
+                    if entity.read(cx).is_loading() {
+                        return;
+                    }
+                    if this.pending_home.as_ref().is_some_and(|p| p.serial == serial) {
+                        if let Some(pending) = this.pending_home.take() {
+                            if pending.same_route {
+                                crate::ui::slot::clear_slot(cx);
+                                this.page = pending.page.into();
+                                cx.notify();
+                            } else {
+                                this.finish_go(Route::Home, pending.page.into(), pending.keep_playing, window, cx);
+                            }
+                        }
+                    }
+                });
+                self.pending_home = Some(PendingHome {
+                    page: home_page,
+                    keep_playing,
+                    same_route,
+                    serial,
+                    _sub: sub,
+                });
+                cx.notify();
+                return;
+            }
+            if same_route {
+                crate::ui::slot::clear_slot(cx);
+                self.page = home_page.into();
+                cx.notify();
+                return;
+            }
+            self.finish_go(Route::Home, home_page.into(), keep_playing, window, cx);
+            return;
+        }
         if route == self.route {
             // re-navigating to the same place refreshes it (like clicking Home again)
             if !matches!(route, Route::Watch { .. }) {
@@ -2355,6 +2409,11 @@ impl AppView {
             }
             return;
         }
+        let page = build_page(&route, window, cx);
+        self.finish_go(route, page, keep_playing, window, cx);
+    }
+
+    fn finish_go(&mut self, route: Route, page: AnyView, keep_playing: bool, window: &mut Window, cx: &mut Context<Self>) {
         crate::ui::slot::clear_slot(cx);
         if cx.global::<UiState>().fullscreen && !matches!(route, Route::Watch { .. } | Route::Shorts(_)) {
             exit_fullscreen(window, cx);
@@ -2363,7 +2422,6 @@ impl AppView {
         if route == Route::Home && !self.search.read(cx).value().is_empty() {
             self.search.update(cx, |s, cx| s.set_value("", window, cx));
         }
-        let page = build_page(&route, window, cx);
         let old_route = std::mem::replace(&mut self.route, route);
         let old_page = std::mem::replace(&mut self.page, page);
         pause_short_on_leave(&old_route, &self.route, cx);
@@ -2427,6 +2485,7 @@ impl AppView {
             return;
         }
         let old_route = self.route.clone();
+        self.pending_home = None;
         cx.set_global(OpenMenu(None));
         crate::player::preview::stop(cx);
         crate::ui::image_cache::on_navigate(cx);
@@ -2806,6 +2865,7 @@ impl AppView {
     /// still minimize even when automatic minimization is turned off.
     fn back_inner(&mut self, keep_playing: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.history.pop() {
+            self.pending_home = None;
             crate::ui::slot::clear_slot(cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
@@ -2837,6 +2897,7 @@ impl AppView {
 
     pub fn forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((r, p)) = self.forward.pop() {
+            self.pending_home = None;
             crate::ui::slot::clear_slot(cx);
             let cur_r = std::mem::replace(&mut self.route, r);
             let cur_p = std::mem::replace(&mut self.page, p);
@@ -2969,7 +3030,7 @@ impl AppView {
             .flex_none()
             .items_center()
             .justify_center()
-            .size_10()
+            .size_8()
             .rounded_full()
             .cursor_pointer()
             .when(open, |d| d.bg(p.hover))
@@ -2981,7 +3042,7 @@ impl AppView {
         if active > 0 {
             btn = btn
                 .child(
-                    icon("arrow-down-to-line").size_5().text_color(p.accent).with_animation(
+                    icon("arrow-down-to-line").size_4().text_color(p.accent).with_animation(
                         "dl-bob",
                         Animation::new(std::time::Duration::from_millis(1100)).repeat().with_easing(pulsating_between(0.35, 1.0)),
                         |svg, d| svg.opacity(d),
@@ -2991,10 +3052,10 @@ impl AppView {
                 .child(
                     div()
                         .absolute()
-                        .left(px(9.))
-                        .right(px(9.))
-                        .bottom(px(5.))
-                        .h(px(3.))
+                        .left(px(6.))
+                        .right(px(6.))
+                        .bottom(px(3.))
+                        .h(px(2.5))
                         .rounded_full()
                         .bg(p.border)
                         .child(div().h_full().rounded_full().bg(p.accent).w(relative(prog.clamp(0.04, 1.0)))),
@@ -3002,17 +3063,17 @@ impl AppView {
                 .child(
                     div()
                         .absolute()
-                        .top(px(1.))
+                        .top(px(0.))
                         .right(px(0.))
-                        .min_w(px(16.))
-                        .h(px(16.))
-                        .px(px(4.))
+                        .min_w(px(14.))
+                        .h(px(14.))
+                        .px(px(3.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .rounded_full()
                         .bg(p.accent)
-                        .text_size(px(10.))
+                        .text_size(px(9.))
                         .font_weight(FontWeight::BOLD)
                         .text_color(white())
                         .child(active.to_string())
@@ -3023,7 +3084,7 @@ impl AppView {
                         ),
                 );
         } else {
-            btn = btn.child(icon("download").text_color(p.text));
+            btn = btn.child(icon("download").size_4().text_color(p.text));
         }
         btn.into_any_element()
     }
@@ -3609,14 +3670,14 @@ impl AppView {
             .flex_none()
             .items_center()
             .h(px(56.))
-            .pl_4()
+            .pl_2()
             .bg(p.bg)
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .child(icon_button("menu", "menu", cx).on_click(cx.listener(|this, _, window, cx| {
+                    .gap_0p5()
+                    .child(topbar_icon_button("menu", "menu", cx).on_click(cx.listener(|this, _, window, cx| {
                         if this.menu_is_drawer(window) {
                             this.drawer_open ^= true;
                         } else {
@@ -3627,34 +3688,22 @@ impl AppView {
                         cx.refresh_windows();
                     })))
                     .child(
-                        icon_button("back", "arrow-left", cx)
+                        topbar_icon_button("back", "arrow-left", cx)
                             .when(!can_back, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.back(window, cx))),
                     )
                     .child(
-                        icon_button("forward", "arrow-right", cx)
+                        topbar_icon_button("forward", "arrow-right", cx)
                             .when(!can_forward, |d| d.opacity(0.35))
                             .on_click(cx.listener(|this, _, window, cx| this.forward(window, cx))),
                     )
                     .when(roomy, |d| {
-                        d.child(icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
-                            .child(
-                                icon_button("new-tab", "plus", cx)
-                                    .on_click(cx.listener(|this, _, window, cx| this.new_tab(Route::Home, true, window, cx))),
-                            )
+                        d.child(topbar_icon_button("refresh", "rotate-cw", cx).on_click(cx.listener(|this, _, window, cx| this.refresh(window, cx))))
                     })
                     .child(
-                        div()
-                            .id("logo")
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .ml_2()
-                            .cursor_pointer()
+                        topbar_icon_button("home", "house", cx)
                             .on_click(Self::open_route_click(Route::Home, cx))
-                            .on_aux_click(Self::middle_click_new_tab(Route::Home, cx))
-                            .child(crate::ui::logo(px(28.)))
-                            .when(wide, |d| d.child(crate::ui::wordmark(cx))),
+                            .on_aux_click(Self::middle_click_new_tab(Route::Home, cx)),
                     ),
             )
             // Native caption hit testing must leave the controls clickable.
@@ -3769,11 +3818,11 @@ impl AppView {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap_1()
+                    .gap_0p5()
                     .child(self.render_dl_button(cx))
-                    .child(icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
+                    .child(topbar_icon_button("settings", "settings", cx).on_click(cx.listener(|this, _, window, cx| this.go(Route::Settings, window, cx))))
                     .child(self.account_button(!wide, cx))
-                    .child(drag_gap("drag-c").w_3())
+                    .child(drag_gap("drag-c").w_1())
                     .child(window_controls(maximized, cx)),
             );
         // On narrow windows the drag gaps shrink to a few pixels, so the controls
@@ -5062,6 +5111,32 @@ impl Render for AppView {
         }
         root = root.children(self.render_dl_panel(cx));
         root = root.children(self.render_menu(window, cx)).children(self.render_dialog(cx)).child(deferred(self.render_toasts(cx)).with_priority(5));
+        if let Some(pending) = &self.pending_home {
+            root = root.child(
+                deferred(
+                    div()
+                        .id("home-loading-bar")
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(3.))
+                        .bg(p.accent.opacity(0.2))
+                        .child(
+                            div()
+                                .h_full()
+                                .bg(p.accent)
+                                .with_animation(
+                                    SharedString::from(format!("home-load-{}", pending.serial)),
+                                    Animation::new(std::time::Duration::from_millis(2500))
+                                        .with_easing(ease_out_quint()),
+                                    |d, t| d.w(relative(0.08 + t * 0.84)),
+                                ),
+                        ),
+                )
+                .with_priority(6),
+            );
+        }
         root
     }
 }
@@ -5153,6 +5228,24 @@ fn drag_gap(id: &'static str) -> Stateful<Div> {
     gap
 }
 
+/// Compact circular icon button for the top bar.
+fn topbar_icon_button(id: impl Into<ElementId>, name: &str, cx: &App) -> Stateful<Div> {
+    let p = pal(cx);
+    div()
+        .id(id.into())
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size_8()
+        .rounded_full()
+        .cursor_pointer()
+        .text_color(p.text)
+        .hover(move |s| s.bg(p.hover))
+        .active(move |s| s.bg(p.pressed()))
+        .child(icon(name).size_4().text_color(p.text))
+}
+
 /// Minimize / maximize / close, drawn in the top bar. The OS handles the clicks
 /// (WindowControlArea), so Snap Layouts on the maximize button work as usual.
 fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
@@ -5164,7 +5257,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .flex_none()
             .items_center()
             .justify_center()
-            .w(px(46.))
+            .w(px(36.))
             .h(px(56.))
             .relative()
             .text_color(p.text)
@@ -5172,7 +5265,7 @@ fn window_controls(maximized: bool, cx: &App) -> impl IntoElement {
             .child(control_rect(area))
             .when(close, |d| d.hover(|s| s.bg(rgb(0xc42b1c)).text_color(white())))
             .when(!close, move |d| d.hover(move |s| s.bg(p.hover)))
-            .child(icon(icon_name).size_4().text_color(p.text))
+            .child(icon(icon_name).size(px(14.)).text_color(p.text))
             // Handle the click ourselves too: Windows only routes it to the caption button
             // when its hit test caught up with the cursor, which isn't always the case.
             // Stopping propagation keeps Windows from acting on it a second time.

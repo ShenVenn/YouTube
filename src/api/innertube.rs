@@ -1313,8 +1313,19 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
         // Only the main token works on its own; "Top chat" and "Live chat" differ
         // by one flag inside it (field 1 = 4 for top, 1 for everything).
         let first = lc.pointer("/continuations/0/reloadContinuationData/continuation").and_then(Value::as_str).map(str::to_string);
-        let top = first.clone();
-        let all = first.map(|t| t.replacen("ggEMCAQY", "ggEMCAEY", 1));
+        // YouTube lists the two views ("Top chat", then "Live chat") in the chat header with a
+        // continuation each: use those, and fall back to the flag swap only when they are missing,
+        // because a token whose bytes changed would silently leave both views on "Top chat".
+        let view_tokens = find(lc, "sortFilterSubMenuRenderer").and_then(|m| m.get("subMenuItems")).and_then(Value::as_array);
+        let view_token = |i: usize| {
+            view_tokens
+                .and_then(|items| items.get(i))
+                .and_then(|x| x.pointer("/continuation/reloadContinuationData/continuation"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
+        let top = view_token(0).or_else(|| first.clone());
+        let all = view_token(1).or_else(|| first.map(|t| t.replacen("ggEMCAQY", "ggEMCAEY", 1)));
         if let (Some(t), Some(a)) = (top, all) {
             w.live_chat = Some((t, a));
         }

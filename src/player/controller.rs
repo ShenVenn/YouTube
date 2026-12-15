@@ -1587,7 +1587,12 @@ impl Player {
         // while keeping a steady live buffer and reconnect resilience (#442).
         if info.is_live {
             opts.push("cache-secs=30".into());
-            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5".into());
+            // Start one segment further behind the live edge than ffmpeg's default (3) and,
+            // after running dry, refill a few seconds before resuming: playing right at the
+            // edge made every slow segment an underrun, and resuming after one second of data
+            // ran dry again at once, so the buffering wheel kept coming back.
+            opts.push("demuxer-lavf-o=reconnect=1,reconnect_streamed=1,reconnect_on_network_error=1,reconnect_delay_max=5,live_start_index=-4".into());
+            opts.push("cache-pause-wait=3".into());
         } else {
             opts.push("cache-secs=40".into());
         }
@@ -2230,7 +2235,16 @@ impl Player {
         let serial = self.load_serial;
         let at_time = self.time;
         let long_pause = self.paused_since.is_some_and(|t| t.elapsed() >= Duration::from_secs(10 * 60));
-        let delay = if long_pause { Duration::from_secs(6) } else { Duration::from_secs(14) };
+        // a live stream refills in bursts and mpv already reconnects by itself: reloading it
+        // after 14 s of waiting restarted playback (new black screen, new wheel) in a loop
+        let live = self.streams.as_ref().is_some_and(|s| s.is_live);
+        let delay = if long_pause {
+            Duration::from_secs(6)
+        } else if live {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(14)
+        };
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |p, cx| {

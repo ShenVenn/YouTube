@@ -103,14 +103,25 @@ fn with_other_family(video_id: &str, first: anyhow::Error) -> Result<StreamInfo>
 fn resolve_once(video_id: &str) -> Result<StreamInfo> {
     let res = resolve_anonymous(video_id);
     let res = match res {
-        // the TV client answers live streams without an HLS manifest, and live
-        // playback needs one: "No playable stream found" (#268)
-        Ok(info) if info.is_live && info.hls_url.is_none() => visionos(video_id)
-            .or_else(|_| ios(video_id))
-            .ok()
-            .filter(|i| i.hls_url.is_some())
-            .map(Ok)
-            .unwrap_or(Ok(info)),
+        Ok(info) if info.is_live => {
+            let max_h = info.video.iter().map(|f| f.height).max().unwrap_or(0);
+            if max_h <= 1080 {
+                tv(video_id)
+                    .or_else(|_| android_vr(video_id))
+                    .ok()
+                    .filter(|i| !i.video.is_empty() && !i.audio.is_empty())
+                    .map(Ok)
+                    .unwrap_or_else(|| {
+                        if info.hls_url.is_some() {
+                            Ok(info)
+                        } else {
+                            visionos(video_id).or_else(|_| ios(video_id))
+                        }
+                    })
+            } else {
+                Ok(info)
+            }
+        }
         other => other,
     };
     with_sign_in_fallback(video_id, res)
@@ -1516,7 +1527,7 @@ pub fn playback_stream<'a>(
     audio_only: bool,
     prefer_avc: bool,
 ) -> Option<PlaybackStream<'a>> {
-    if info.hls_only || info.is_live || (info.video.is_empty() && info.muxed.is_empty()) {
+    if info.hls_only || (info.video.is_empty() && info.muxed.is_empty()) {
         return info.hls_url.as_deref().map(PlaybackStream::Hls);
     }
     let (video, audio) = pick_formats(info, quality, codec, language);

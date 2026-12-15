@@ -23,6 +23,8 @@ struct LiveChat {
     hidden: bool,
     /// bumped to stop the running poll loop when switching views
     generation: u64,
+    /// how many times in a row the poll loop restarted itself after failing
+    restarts: u32,
     sending: bool,
     input: Entity<InputState>,
     scroll: ScrollHandle,
@@ -251,9 +253,12 @@ impl WatchPage {
         self.chat = Some(LiveChat {
             messages: Vec::new(),
             error: None,
-            top: true,
+            // every message by default: "Top chat" is YouTube's filtered view and hides
+            // most of a busy chat, which looks like the chat not updating
+            top: false,
             hidden: false,
             generation: 0,
+            restarts: 0,
             sending: false,
             input,
             scroll: ScrollHandle::new(),
@@ -271,6 +276,8 @@ impl WatchPage {
         let generation = chat.generation;
         let mut token = if chat.top { top_tok } else { all_tok };
         cx.spawn(async move |this, cx| {
+            let mut fails = 0u32;
+            let mut restart = false;
             loop {
                 let t = token.clone();
                 let res = blocking(move || innertube::live_chat(&t)).await;
@@ -289,6 +296,8 @@ impl WatchPage {
                         let go = match res {
                             Ok(b) => {
                                 chat.error = None;
+                                chat.restarts = 0;
+                                fails = 0;
                                 let seen: std::collections::HashSet<String> = chat.messages.iter().rev().take(300).map(|m| m.id.clone()).collect();
                                 chat.messages.extend(b.messages.into_iter().filter(|m| m.id.is_empty() || !seen.contains(&m.id)));
                                 if chat.messages.len() > CHAT_KEEP {
@@ -310,8 +319,18 @@ impl WatchPage {
                             Err(e) => {
                                 let _ = e;
                                 chat.error = Some("Could not load chat, retrying…".into());
-                                wait = 10000;
-                                true
+                                fails += 1;
+                                if fails >= 3 && chat.restarts < 3 {
+                                    // the continuation token went stale: polling it again never
+                                    // recovers, so start over from the page's own token
+                                    chat.restarts += 1;
+                                    restart = true;
+                                    wait = 3000;
+                                    false
+                                } else {
+                                    wait = if fails < 3 { 4000 } else { 10000 };
+                                    true
+                                }
                             }
                         };
                         if at_bottom {
@@ -322,6 +341,14 @@ impl WatchPage {
                     })
                     .unwrap_or(false);
                 if !keep_going {
+                    if restart {
+                        cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.chat.as_ref().is_some_and(|c| c.generation == generation) {
+                                this.start_chat(cx);
+                            }
+                        });
+                    }
                     break;
                 }
                 cx.background_executor().timer(std::time::Duration::from_millis(wait)).await;

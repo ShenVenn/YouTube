@@ -1310,12 +1310,7 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
         }
     }
     if let Some(lc) = find(&r, "liveChatRenderer").filter(|lc| !lc.get("isReplay").and_then(Value::as_bool).unwrap_or(false)) {
-        // Only the main token works on its own; "Top chat" and "Live chat" differ
-        // by one flag inside it (field 1 = 4 for top, 1 for everything).
         let first = lc.pointer("/continuations/0/reloadContinuationData/continuation").and_then(Value::as_str).map(str::to_string);
-        // YouTube lists the two views ("Top chat", then "Live chat") in the chat header with a
-        // continuation each: use those, and fall back to the flag swap only when they are missing,
-        // because a token whose bytes changed would silently leave both views on "Top chat".
         let view_tokens = find(lc, "sortFilterSubMenuRenderer").and_then(|m| m.get("subMenuItems")).and_then(Value::as_array);
         let view_token = |i: usize| {
             view_tokens
@@ -1325,7 +1320,7 @@ pub fn watch_next(video_id: &str, playlist_id: Option<&str>) -> Result<WatchInfo
                 .map(str::to_string)
         };
         let top = view_token(0).or_else(|| first.clone());
-        let all = view_token(1).or_else(|| first.map(|t| t.replacen("ggEMCAQY", "ggEMCAEY", 1)));
+        let all = view_token(1).or_else(|| top.clone());
         if let (Some(t), Some(a)) = (top, all) {
             w.live_chat = Some((t, a));
         }
@@ -2049,9 +2044,15 @@ fn chat_message(item: &Value) -> Option<ChatMessage> {
     })
 }
 
-/// One poll of a live chat. Reading needs no account.
+/// One poll of a live chat.
 pub fn live_chat(token: &str) -> Result<ChatBatch> {
-    let r = call("live_chat/get_live_chat", json!({ "continuation": token }))?;
+    let body = json!({ "continuation": token });
+    let r = if let Some(account) = super::web::session_identity() {
+        super::web::web_call_for_session(&account, "live_chat/get_live_chat", body.clone())
+            .or_else(|_| live_chat_anon(body))?
+    } else {
+        live_chat_anon(body)?
+    };
     let c = r.pointer("/continuationContents/liveChatContinuation").ok_or_else(|| anyhow!("chat has ended"))?;
     let mut batch = ChatBatch { timeout_ms: 5000, ..Default::default() };
     for a in c.get("actions").and_then(Value::as_array).into_iter().flatten() {
@@ -2064,6 +2065,23 @@ pub fn live_chat(token: &str) -> Result<ChatBatch> {
         batch.timeout_ms = next.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
     }
     Ok(batch)
+}
+
+fn live_chat_anon(mut body: Value) -> Result<Value> {
+    let mut ctx = web_context();
+    if let Some(vd) = super::streams::visitor_data() {
+        ctx["client"]["visitorData"] = json!(vd);
+    }
+    body["context"] = ctx;
+    http::post_json(
+        &format!("{BASE}/live_chat/get_live_chat?prettyPrint=false"),
+        &body,
+        &[
+            ("X-YouTube-Client-Name", "1"),
+            ("X-YouTube-Client-Version", WEB_VERSION),
+            ("Origin", "https://www.youtube.com"),
+        ],
+    )
 }
 
 #[cfg(test)]
